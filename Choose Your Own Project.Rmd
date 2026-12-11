@@ -1,0 +1,902 @@
+---
+title: "edX Choose Your Own"
+author: "Keagan Wall"
+date: "2026-12-11"
+output: pdf_document
+header-includes:
+  - \usepackage{fvextra}
+  - \DefineVerbatimEnvironment{Highlighting}{Verbatim}{breaklines,commandchars=\\\{\}}
+---
+
+# Overview
+
+This project builds a model to show which players in NBA history shoot the best. The dataset, from hoopR, contains ~14.2 million plays, 5.2 million of which are field goal attempts ("shots"). This data is pulled from play-by-play data from every available ESPN play-by-play season from hoopR (2002-2026). Following a similar setup to the movieLens code, the data is split into an `edx` set, used for all model development
+
+Our goal is to minimize the root mean squared error (RMSE) between our predicted shot making probability and the actual result of the shot on the `test_set` set.
+
+The key steps were:
+
+0. **Loading the hoopR data:** loading the 2002-2026 NBA play-by-play data.
+  - MEMORY NOTE: the full table is large. Plan on 16 GB of RAM.
+  - Redundant columns are dropped as each season loads to keep it lighter.
+1. **Data cleaning and setup:** checking data quality and creating desired variables, such as calculating shot distance via coordinates.
+2. **Data exploration:** testing whether our hypothesized effects related to shot make probability.
+3. **Baseline models:** building up from a model that predicts the chance that the shot was made, adding all of our effects one at a time.
+4. **Regularization of shooter:** shrinking shooter effects that are based on few shots, with the amount of shrinkage tuned on a separate test set. This determined who the best shooters are after accounting for how many shots they have taken in their career.
+
+```{r setup, include=FALSE}
+options(width = 80)
+knitr::opts_chunk$set(message = FALSE, warning = FALSE,
+                      cache = TRUE, cache.lazy = FALSE, autodep = TRUE)
+```
+
+\newpage
+
+# Methods and Analysis
+## 0) Initial Setup: Load data, create test/train splits.
+
+Install packages if missing and create RMSE function
+```{r libaries, warning=FALSE, cache=TRUE, cache.lazy=FALSE, message=FALSE, warning=FALSE}
+if (!require(tidyverse))  install.packages("tidyverse",  repos = "http://cran.us.r-project.org")
+if (!require(hoopR))      install.packages("hoopR",      repos = "http://cran.us.r-project.org")
+if (!require(data.table)) install.packages("data.table", repos = "http://cran.us.r-project.org")
+if (!require(caret)) install.packages("caret", repos = "http://cran.us.r-project.org")
+if (!require(formatR)) install.packages("formatR", repos = "http://cran.us.r-project.org")
+
+library(tidyverse)
+library(hoopR)
+library(data.table)
+library(caret)
+
+## Create RMSE function
+RMSE <- function(true_ratings, predicted_ratings){
+  sqrt(mean((true_ratings - predicted_ratings)^2))
+}
+```
+
+Download NBA Data from hoopR
+```{r load-seasons, warning=FALSE, cache=TRUE, cache.lazy=FALSE, message=FALSE}
+# Each season is large. Adjust timeout time to allow slow connections 
+options(timeout = 1200)
+
+SEASONS <- 2002:2026
+
+# Drop columns that we will not need
+DROP_COLS <- c(
+  "home_team_name_alt", "away_team_name_alt",
+  "home_team_mascot",   "away_team_mascot",
+  "wallclock",
+  "lag_qtr", "lead_qtr", "lag_half", "lead_half",
+  "lag_game_half", "lead_game_half",
+  "period_display_value", "short_description"
+)
+
+# Pull one season at a time 
+pull_season <- function(season, tries = 3) {
+  for (i in seq_len(tries)) {
+    out <- tryCatch(hoopR::load_nba_pbp(seasons = season), error = function(e) NULL)
+    if (!is.null(out) && nrow(out) > 0) {
+      out <- as.data.table(out)
+      out[, intersect(DROP_COLS, names(out)) := NULL]
+      message(sprintf("Season %d: %s plays", season, format(nrow(out), big.mark = ",")))
+      return(out)
+    }
+    message(sprintf("Season %d: attempt %d failed, retrying...", season, i))
+    Sys.sleep(5)
+  }
+  stop(sprintf("Season %d failed after %d attempts. Check your internet connection and re-run.", season, tries))
+}
+
+pbp_list <- lapply(SEASONS, pull_season)
+
+# Use rbindlist because columns differ slightly over time
+nba_pbp <- rbindlist(pbp_list, use.names = TRUE, fill = TRUE)
+rm(pbp_list); invisible(gc())
+```
+
+## 1) View data, create variables, and filter.
+
+Let's take a quick look at the data. 
+```{r quick-look, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+##### Quick look #####
+dim(nba_pbp)
+glimpse(nba_pbp)
+
+# Plays, games and field goal attempts (shots, excluding free throws) per season
+nba_pbp %>%
+  group_by(season) %>%
+  summarise(
+    n_plays = n(),
+    n_games = n_distinct(game_id),
+    n_fga   = sum(shooting_play & !grepl("Free Throw", type_text), na.rm = TRUE)
+  ) %>%
+  knitr::kable(
+    col.names   = c("Season", "Plays", "Games", "Field goal attempts"),
+    format.args = list(big.mark = ","),
+    caption     = "Plays, games and field goal attempts by season"
+  )
+```
+
+Important to note:
+
+- 2002 is not full year (likely a data issue) - it will be removed later anyway. 
+- 2020 was a shortened season (COVID)
+
+
+We are going to need some specific calculations going forward for prediction. Create them. 
+
+```{r data-calculations, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## Calculate shot distance from the coordinates
+nba_pbp <- nba_pbp %>%
+  mutate(
+    shot_distance = round(sqrt((abs(coordinate_x) - 41.75)^2 + coordinate_y^2), 0) ## Round within nearest foot
+  )
+
+## Many player_ids are listed
+  ## athlete_id_1 is the shooter, which is what we desire
+  ## athlete_id_2 & athlete_id_3 are other players valuable for context, but not for this analysis (assisters, foulers)
+nba_pbp <- nba_pbp %>%
+  mutate(
+    shooter_id = athlete_id_1, 
+    shooter_name = athlete_name_1
+  )
+
+## Make an identifier for whether the shooter is playing at home stadium or away
+nba_pbp <- nba_pbp %>%
+  mutate(
+    shooter_is_home = ifelse(team_id == home_team_id, 1, 0)
+  ) %>%
+  filter(
+    !is.na(shooter_is_home)
+  )
+```
+
+
+Next, we are going to filter the data. 
+```{r data-filtering, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## Remove Free Throws and data issues
+shots <- nba_pbp %>%
+  filter(
+    shooting_play == TRUE, ## Keep only shot attempts
+    !grepl("Free Throw", type_text), ## Remove free throws, we want to predict shots in the flow of the game, not at dead balls
+    !(type_text %in% c("Not Available", "No Shot (Default Shot)", "Double Personal Foul")), ## Remove other undesired shot types / data errors
+  )
+  
+sort(unique(shots$type_text))
+## We have 55 unique types of shots. These will be handled similarly to genres
+
+## Remove NA values from time remaining in game
+shots <- shots %>%
+  filter(
+    !is.na(end_game_seconds_remaining)
+  )
+```
+
+## 2) Data Quality Checks
+
+Next, we are going to check the quality of the data
+```{r data-quality1, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## There are some shots that are not possible (or highly unlikely) at certain coordinates
+  ## For example, 3 point attempts can not have a shot_distance of less than 22 ft and shots right next to the rim can not be Jump Shots
+
+## The hoop is at coordinates (x = +/- 41.75 and y = 0)
+shots <- shots %>%
+  mutate(
+    at_hoop_spot = abs(coordinate_x) == 41.75 & coordinate_y == 0,
+    is_jumper = grepl("Jump Shot", type_text)
+  )
+
+shots %>%
+  group_by(season) %>%
+  summarise(pct_at_hoop_spot = mean(at_hoop_spot),
+            jumpers_at_hoop  = sum(at_hoop_spot & is_jumper)) %>%
+  ggplot(aes(season, pct_at_hoop_spot)) +
+  geom_col() +
+  geom_vline(xintercept = 2010.5, linetype = "dashed") +
+  scale_y_continuous(labels = scales::percent) +
+  labs(title = "Shots logged at the exact center of the hoop",
+       subtitle = "Before 2011, about 1 in 4 shots was given this default location",
+       x = "Season", y = "% of field goal attempts") +
+  theme_minimal()
+```
+
+We can see that prior to 2011, ~ 25% of all shots were marked at the exact center of the rim. This is clearly an error. 
+
+We are only going to keep post-2010 data onward for this reason.
+
+```{r data-quality2, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+shots <- shots %>%
+  filter(season >= 2011)
+```
+
+Next, we filter out the shots that are "Jump Shots" while at the rim - not possible in regulation basketball (or highly highly unlikely).
+
+```{r data-quality3, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+shots <- shots %>%
+  filter(
+    !(at_hoop_spot & is_jumper)
+  )
+```
+
+Next, filter out the 3-point shots that are < 22 ft from the hoop. All 3 point shots have to be at least 22 feet away from the hoop as 22 feet marks the shortest section of the 3-point line. 
+
+
+However, it is difficult in this dataset to determine whether or not a shot is a 3 point attempt. 
+
+There is an indicator column for 2021-2026 for "points_attempted" but it is NA for all <2021 years, and I don't want to shrink the dataset further.
+
+Our best bet is to use court geometry. The 3-point line is not a fully smooth arc, it is an arc for most, but cuts into a straight line for both corners of the court, where a 3 pointer is 22 feet (as opposed to 23 feet 9 inches around the smooth arc)
+
+We can also use a text identifier that includes "three point" in the description of the play to catch any others.
+
+```{r data-quality4, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+shots <- shots %>%
+  mutate(
+    is_corner = abs(coordinate_y) >= 22 & abs(coordinate_x) >= 33,
+    is_three_geo = if_else(is_corner, TRUE, shot_distance >= 23.75),
+    is_three = is_three_geo |
+      grepl("three point", text, ignore.case = TRUE) |
+      score_value == 3
+  )
+
+tibble_3_calculations <- shots %>%
+  filter(
+    season >= 2021, 
+    !is.na(points_attempted),
+    points_attempted != 0
+  ) %>%
+  mutate(
+    is_three_guess = ifelse(is_three, 'guessed_3', 'guessed_not_3')
+  ) %>%
+  group_by(points_attempted, is_three_guess) %>%
+  reframe(
+    count = n()
+  ) %>%
+  pivot_wider(
+    names_from = is_three_guess, 
+    values_from = count
+  )
+tibble_3_calculations
+```
+
+Next, let's use accuracy, sensitivity, and specificity to determine whether our "guess" for whether a shot is a three point attempt is a good predictor.
+```{r data-quality5, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## Calculate accuracy, sensitivity, specificity to see if we can have confidence in this as a solid 3-point identifier calculation
+TP <- tibble_3_calculations$guessed_3[tibble_3_calculations$points_attempted == 3]
+FN <- tibble_3_calculations$guessed_not_3[tibble_3_calculations$points_attempted == 3]
+FP <- tibble_3_calculations$guessed_3[tibble_3_calculations$points_attempted == 2]
+TN <- tibble_3_calculations$guessed_not_3[tibble_3_calculations$points_attempted == 2]
+
+(TP + TN) / (TP + TN + FP + FN) 
+# Accuracy = 0.9984
+TP / (TP + FN)                   
+# Sensitivity = 0.9979
+TN / (TN + FP)
+# Specificity = 0.9988
+```
+
+All of these metrics are > 0.997. Very strong performance. We will continue with high confidence in this prediction.
+
+```{r data-quality6, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## Remove shots that are < 22 feet and marked as threes
+shots <- shots %>%
+  filter(
+    !(is_three & shot_distance < 22)
+  )
+
+shot_attempts_by_player <- shots %>% 
+  group_by(shooter_id) %>%
+  reframe(
+    shots_attempted = n()
+  ) 
+
+shot_attempts_by_player %>% 
+  ggplot(aes(shots_attempted)) +
+  geom_histogram(bins = 100) +
+  scale_x_log10() +
+  labs(
+    title = "Number of Shot Attempts by Player",
+    x = "Number of Shots"
+  ) +
+  theme_minimal()
+
+shot_attempts_by_player <- shot_attempts_by_player %>%
+  filter(
+    shots_attempted >= 100
+  )
+
+shots <- shots %>%
+  filter(
+    shooter_id %in% shot_attempts_by_player$shooter_id
+  )
+```
+
+## 3) Data exploration
+
+Let's investigate which variables may have an impact on shot making.
+
+Let's start by making some assumptions based on knowledge about basketball
+
+1. Players' shooting differs greatly. For example, Stephen Curry is the consensus greatest shooter in basketball history. He will make more shots than almost anyone, especially at distance / difficulty.
+
+2. As the game goes further on, players get more tired. Less likely to make shots as game continues. 
+
+3. If the player is playing at their home stadium, they have much more experience there. More likely to make shots at home. 
+
+4. The further you get from the hoop, the harder it is to make shots. Less likely to make shots as distance increases.
+
+5. Type of shot matters a lot. For example, "Fade" shots are typically only attempted when there is a defender nearby, making it difficult to make. 
+
+6. While it may be intuitive to think shot distance is the determiner, and identifying a 3-point attempt v. a shot inside the 3 point arc is a moot point after accounting for distance, 
+    - in today's modern NBA, many players focus their practice on shots near the rim and just past the 3-point line, not in between. These 'midrange' shots (<22 feet), although closer to the basket, are usually scored at a worse clip since they are not practiced
+
+7. Players have gotten more talented as time continues with better training/nutrition/etc. Test FG% over season
+
+```{r data-correlations1, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 1) Show Relationship between Player and if they scored on a shot
+oneway.test(scoring_play ~ shooter_id, data = shots, var.equal = TRUE)
+```
+
+There is a significant relationship between who shoots the ball and if the shot is made. 
+
+```{r data-correlations2, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 2) Show Relationship between time remaining in the game and if they scored on a shot
+shots %>%
+  group_by(end_game_seconds_remaining) %>% 
+  reframe(
+    shot_percentage = sum(scoring_play) / n()
+  ) %>%
+  ggplot(aes(x=end_game_seconds_remaining, y=shot_percentage)) +
+  geom_smooth() +
+  scale_y_continuous(labels = scales::label_percent()) +
+  scale_x_reverse() + # Reverse the x axis so the start of the game is on the left
+  labs(
+    title = "Average Shot Made Percentage by Time Remaining in Game",
+    y = "Shot Made Percentage",
+    x = "Time Remaining in Game"
+  ) +
+  theme_minimal() +
+  geom_vline(xintercept = c(720, 720*2, 720*3)) +
+  annotate("text",
+         x = c(2520, 1800, 1080, 360),
+         y = Inf, vjust = 1.5,
+         label = c("Q1", "Q2", "Q3", "Q4"),
+         fontface = "bold", color = "grey30")
+```
+
+
+Interestingly, there isn't much evidence to support evidence of players getting tired and thus making shots at a worse clip
+
+  - However, the start of the game shows significance with making less shots. Likely players "warming up" and easing into the rhythm of the game 
+  - Also, by adding the end of quarters, we can see towards the end of the first quarter, after peaking, shot made percentage drops. 
+    - This is likely due to the starters (the best players on the team, so they start playing) rest while their replacement (less good) players come into the game
+
+```{r data-correlations3, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 3) Show Relationship between home player v. away player and if they scored on a shot
+oneway.test(scoring_play ~ shooter_is_home, data = shots, var.equal = TRUE)
+```
+There is a significant relationship between if the shooter is playing at their home stadium (v. away) and if the shot is made. 
+
+```{r data-correlations4, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 4) Show Relationship between shot distance and if they scored on a shot
+shots %>%
+  group_by(shot_distance) %>% 
+  reframe(
+    shot_percentage = sum(scoring_play) / n()
+  ) %>%
+  ggplot(aes(x=shot_distance, y=shot_percentage)) +
+  geom_smooth() +
+  scale_y_continuous(labels = scales::label_percent()) +
+  labs(
+    title = "Average Shot Made Percentage by Distance from Hoop",
+    y = "Shot Made Percentage",
+    x = "Distance from Hoop (feet)"
+  ) +
+  theme_minimal() +
+  geom_vline(xintercept = c(22, 23.75)) +
+  annotate("text",
+         x = c(22, 23.75), y = Inf,
+         label = c("Corner 3 (22 ft)", "Arc 3 (23.75 ft)"),
+         angle = 90, hjust = 1.1, vjust = c(-0.5, 1.5),
+         size = 3, color = "grey30")
+```
+
+
+Definitely a relationship we need to account for. 
+
+  1. Shots significantly farther from the hoop drop off drastically
+
+  2. Levels out near the 3 point line
+
+  3. Large variance near the rim (~0 ft). Likely due to taller players having high percentages here (>50%) and smaller players have low percentages here (<30%)
+
+```{r data-correlations5, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 5) Show Relationship between type of shot (Jump Shot, Layup, Floater, etc.) and if they scored on a shot
+oneway.test(scoring_play ~ type_text, data = shots, var.equal = TRUE)
+```
+There is a significant relationship between the type of shot and if the shot is made. 
+
+```{r data-correlations6, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 6) Show Relationship between 3 pointer or not and if they scored on a shot
+oneway.test(scoring_play ~ is_three, data = shots, var.equal = TRUE)
+```
+There is a significant relationship between whether or not the shot attempt is worth 2 or 3 points if made and if the shot is made. 
+
+```{r data-correlations7, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 7) Show Relationship between time (season) and if they scored on a shot
+shots %>%
+  group_by(season) %>% 
+  reframe(
+    shot_percentage = sum(scoring_play) / n()
+  ) %>%
+  ggplot(aes(x=season, y=shot_percentage)) +
+  geom_smooth() +
+  scale_y_continuous(labels = scales::label_percent(), limits = c(0.4, 0.5)) +
+  labs(
+    title = "Average Shot Made Percentage by Season",
+    y = "Shot Made Percentage",
+    x = "Season (Year)"
+  ) +
+  theme_minimal() 
+```
+Not much of a change, we will drop this variable. Likely to have been more significant if more history was included. 
+
+This gives us our full list of variables to account for:
+
+- Player ID
+- Time Remaining in Game
+- Shooter is playing at home stadium v. away
+- Shot Distance (from hoop)
+- Type of shot
+- Shot is worth 3 points or 2
+
+
+## Model Creation
+### Create our Test / Train Dataframes
+```{r data-split, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+# Create edx and final_holdout_test sets like movielens
+
+# Keep only the columns the models need. The full pbp table is huge, and
+# carrying ~60 unused columns through every split wastes a lot of memory.
+shots_model <- shots %>%
+  as_tibble() %>%
+  mutate(
+    made = as.integer(scoring_play)
+  ) %>%
+  select(
+    id,
+    game_id,
+    season,
+    shooter_id,
+    type_text,
+    shooter_name,
+    shot_distance,
+    is_three,
+    shooter_is_home,
+    end_game_seconds_remaining,
+    made
+  )
+
+rm(nba_pbp, shots); invisible(gc())    # free memory once the model table exists
+
+# Final hold-out test set will be 10% of the shot data
+set.seed(1, sample.kind = "Rounding")
+test_index <- createDataPartition(y = factor(shots_model$made), times = 1, p = 0.1, list = FALSE)
+edx  <- shots_model[-test_index, ]
+temp <- shots_model[test_index, ]
+
+# Make sure shooter_id and type_text in final hold-out test set are also in edx set
+final_holdout_test <- temp %>%
+  semi_join(edx, by = "shooter_id") %>%
+  semi_join(edx, by = "type_text")
+
+# Add rows removed from final hold-out test set back into edx set
+removed <- anti_join(temp, final_holdout_test, by = "id")
+edx <- bind_rows(edx, removed)
+
+rm(test_index, temp, removed, shots_model)
+
+##########################################################
+# Split edx into train_set and test_set for model building
+
+set.seed(1, sample.kind = "Rounding")
+test_index <- createDataPartition(y = factor(edx$made), times = 1, p = 0.1, list = FALSE)
+train_set <- edx[-test_index, ]
+temp      <- edx[test_index, ]
+
+test_set <- temp %>%
+  semi_join(train_set, by = "shooter_id") %>%
+  semi_join(train_set, by = "type_text")
+
+removed   <- anti_join(temp, test_set, by = "id")
+train_set <- bind_rows(train_set, removed)
+
+rm(test_index, temp, removed)
+
+```
+
+### Naive Model
+
+```{r models-basic, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+mu <- mean(train_set$made)
+
+naive_predicted_rankings <- test_set %>%
+  mutate(pred = mu)
+RMSE(naive_predicted_rankings$pred, naive_predicted_rankings$made)
+```
+Our baseline RMSE is `r round(RMSE(naive_predicted_rankings$pred, naive_predicted_rankings$made), 4)`. How much we are able to improve from here will be our main goal.
+
+### Basic Models
+
+Let's start by adding whether the shooter is playing home versus at an away team's stadium.
+```{r models-basic1, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 1) Get effect of home vs away
+diff_by_home <- train_set %>%
+  group_by(shooter_is_home) %>%
+  reframe(
+    b_home = mean(made - mu)
+  )
+
+h_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  mutate(pred = mu + b_home)
+
+RMSE(h_predicted_rankings$pred, h_predicted_rankings$made) 
+```
+RMSE stays about the same, `r round(RMSE(h_predicted_rankings$pred, h_predicted_rankings$made), 4)`.
+
+Next, let's add the effect of shot type. 
+```{r models-basic2, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 2) Get effect of shot type
+diff_by_home_type <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  group_by(type_text) %>%
+  reframe(
+    b_type = mean(made - mu - b_home)
+  )
+
+ ht_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  mutate(pred = mu + b_home + b_type)
+
+RMSE(ht_predicted_rankings$pred, ht_predicted_rankings$made) 
+```
+Pretty solid improvement, RMSE is now `r round(RMSE(ht_predicted_rankings$pred, ht_predicted_rankings$made), 4)`.
+
+Next, let's add the effect of whether a shot was a 2-point attempt v. a 3-point attempt. 
+```{r models-basic3, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 3) Get effect of three or two point shot
+diff_by_home_type_three <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  group_by(is_three) %>%
+  reframe(
+    b_three = mean(made - mu - b_home - b_type)
+  )
+
+htt_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  mutate(pred = mu + b_home + b_type + b_three) 
+
+RMSE(htt_predicted_rankings$pred, htt_predicted_rankings$made) 
+```
+Not much of a change, RMSE is `r round(RMSE(htt_predicted_rankings$pred, htt_predicted_rankings$made), 4) `.
+
+
+Use a Loess model to add the effect of time remaining in the game. 
+```{r models-basic4, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 4) Get effect of time remaining in game
+time_data <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  group_by(end_game_seconds_remaining) %>%
+  reframe(
+    residual_time = mean(made - mu - b_home - b_type - b_three)
+  ) 
+
+time_loess <- caret::train(
+  residual_time ~ end_game_seconds_remaining,
+  data = time_data, 
+  method = 'gamLoess'
+)
+
+time_loess$bestTune
+
+time_loess_final <- loess(residual_time ~ end_game_seconds_remaining,
+                          data = time_data, 
+                          span = time_loess$bestTune$span, 
+                          degree = time_loess$bestTune$degree)
+
+
+diff_by_home_type_three_time <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+    pred = mu + b_home + b_type + b_three + b_time
+  )
+
+httt_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+    pred = mu + b_home + b_type + b_three + b_time
+  )
+
+RMSE(httt_predicted_rankings$pred, httt_predicted_rankings$made) 
+```
+Not a significant improvement here either. RMSE is `r round(RMSE(httt_predicted_rankings$pred, httt_predicted_rankings$made), 4)`.
+
+
+Next, add the effect of shot distance.
+```{r models-basic5, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 5) Get effect of shot distance (rounded to the foot, treated like a category)
+diff_by_home_type_three_time_distance <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  mutate(b_time = predict(time_loess_final, newdata = end_game_seconds_remaining)) %>%
+  group_by(shot_distance) %>%
+  summarise(b_distance = mean(made - mu - b_home - b_type - b_three - b_time))
+
+
+htttd_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  left_join(diff_by_home_type_three_time_distance, by = 'shot_distance') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+    pred = mu + b_home + b_type + b_three + b_time + b_distance
+  )
+
+RMSE(htttd_predicted_rankings$pred, htttd_predicted_rankings$made) 
+```
+Slight improvement. RMSE is now `r round(RMSE(htttd_predicted_rankings$pred, htttd_predicted_rankings$made), 4)`.
+
+Now, we will add the effect of shooter, which is what we desire. We have accounted for several variables, hoping to narrow down just the shooter effect to define our "best" shooters in NBA history. 
+```{r models-basic6, warning=FALSE, cache=TRUE, cache.lazy=FALSE}
+## 6) Get effect of shooter/player (desired)
+diff_by_home_type_three_time_distance_shooter <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  left_join(diff_by_home_type_three_time_distance, by = 'shot_distance') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+  ) %>%
+  group_by(shooter_id) %>%
+  reframe(
+    b_shooter = mean(made - mu - b_home - b_type - b_three - b_time - b_distance),
+  ) 
+
+htttds_predicted_rankings <- test_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  left_join(diff_by_home_type_three_time_distance, by = 'shot_distance') %>%
+  left_join(diff_by_home_type_three_time_distance_shooter, by = 'shooter_id') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+    pred = mu + b_home + b_type + b_three + b_time + b_distance + b_shooter
+  )
+
+RMSE(htttds_predicted_rankings$pred, htttds_predicted_rankings$made)
+```
+
+Slight improvement here as well, RMSE is `r round(RMSE(htttds_predicted_rankings$pred, htttds_predicted_rankings$made), 4)`. 
+
+Normally, next step here would be to test these models against the `final_holdout_test` for RMSE, like in movieLens. However, there are significant limitations here with RMSE, due to the nature of the data. 
+
+RMSE has not seemed to improve much from the naive model (~4.7% improvement from the train/test models), there is a limit to how low we can get RMSE with this data. 
+
+Each shot in the NBA is a Bernoulli trial: it goes in with some true probability $p_i$.
+Even a model that predicts $p_i$ exactly still has error, because the
+outcome is 0 or 1. The expected squared error on a single shot is
+
+$$
+p_i(1-p_i)
+$$
+
+which is the variance of a Bernoulli outcome. Averaging over all shots gives
+the lowest (best) RMSE any model could achieve if its probabilities were exactly correct:
+
+$$
+\text{RMSE}_{\text{best}} = \sqrt{\frac{1}{N}\sum_{i=1}^{N} p_i(1-p_i)}
+$$
+
+We don't observe the true $p_i$, so we plug in our model's predictions. The
+naive model predicts $\mu$ for every shot, so its floor is
+$\sqrt{\mu(1-\mu)}$, which is exactly its RMSE. Any improvement has to come
+from predictions that move away from the league average.
+
+```{r rmse-floor, cache=TRUE, cache.lazy=FALSE}
+best_preds <- htttds_predicted_rankings   # swap in your final model's predictions
+
+naive_rmse <- RMSE(rep(mu, nrow(test_set)), test_set$made)
+naive_floor <- sqrt(mu * (1 - mu))
+
+p <- pmin(pmax(best_preds$pred, 1e-15), 1 - 1e-15)
+model_rmse  <- RMSE(p, best_preds$made)
+model_floor <- sqrt(mean(p * (1 - p)))
+
+# Share of the possible improvement (naive -> floor) the model captured
+pct_captured <- (naive_rmse - model_rmse) / (naive_rmse - model_floor)
+
+tibble(
+  Quantity = c("Naive RMSE", "Naive floor: sqrt(mu(1-mu))",
+               "Model RMSE", "Model floor: sqrt(mean(p(1-p)))",
+               "Share of possible improvement captured"),
+  Value = c(naive_rmse, naive_floor, model_rmse, model_floor, pct_captured)
+) %>%
+  knitr::kable(digits = 4)
+```
+
+The plot below shows the per-shot error floor $p(1-p)$. It peaks at 0.25 when
+$p = 0.5$, and most NBA shots sit close to that peak, which is why RMSE
+stays high even for a good model.
+
+```{r floor-plot, fig.height = 4, cache=TRUE, cache.lazy=FALSE}
+tibble(pred = p) %>%
+  ggplot(aes(pred)) +
+  geom_histogram(aes(y = after_stat(density)), bins = 50,
+                 fill = "grey80", color = "white") +
+  stat_function(fun = function(x) x * (1 - x) * 4,
+                color = "steelblue", linewidth = 1) +
+  scale_x_continuous(labels = scales::percent) +
+  scale_y_continuous(sec.axis = sec_axis(~ . / 4, name = "Per-shot error floor p(1 - p)")) +
+  labs(title = "Most shots are close to coin flips",
+       subtitle = "Bars: distribution of predicted make probabilities. Line: irreducible error at each probability",
+       x = "Predicted make probability", y = "Density") +
+  theme_minimal()
+```
+
+So, with that being said, our test RMSE of `r round(RMSE(htttds_predicted_rankings$pred, htttds_predicted_rankings$made), 4)` is very good, given the limit of RMSE here. So, let's look at who the best shooters are, by looking at the best shooter effects (`b_shooter`) by player. 
+
+\newpage 
+
+# Results
+
+## Unregularized shooter effects
+
+The shooter effect `b_shooter` is how much more often a player makes shots than the model expects, given the shot's type, distance, 2- or 3-point value, game time and home/away status. A `b_shooter` of 0.05 means a player makes 5 percentage points more of his shots than an average NBA player taking the same shots.
+
+```{r best-shooters, fig.height = 4, cache=TRUE, cache.lazy=FALSE}
+player_names <- edx %>% distinct(shooter_id, shooter_name)
+
+diff_by_home_type_three_time_distance_shooter %>%
+  inner_join(player_names, by = "shooter_id") %>%
+  arrange(desc(b_shooter)) %>%
+  head(10) %>%
+  select(shooter_name, b_shooter) %>%
+  knitr::kable(digits = 3, col.names = c("Player", "b_shooter"),
+               caption = "Top 10 shooters, unregularized")
+```
+
+There seems to be an issue here. Who is Blake Hinson? I've been an NBA fan for more than 2 decades and I do not recognize the name. 
+
+After researching, Blake Hinson played very few NBA games and just barely met the threshold of 100 shots attempted to be included in the data. 
+
+Regularizing by number of shots should fix this. 
+
+## Regularized shooter effects
+
+We shrink each shooter's effect toward zero according to how many shots it is based on: $b_{shooter} = \frac{\sum \text{residual}}{n + \alpha}$. The penalty $\alpha$ is tuned on `test_set`.
+
+```{r best-shooters2, fig.height = 4, cache=TRUE, cache.lazy=FALSE}
+## Let's regularize shooter by number of shots
+alphas <- c(0, 10, 25, 50, 100, 200, 300, 500, 1000)
+
+shooter_residuals <- train_set %>%
+  left_join(diff_by_home, by = 'shooter_is_home') %>%
+  left_join(diff_by_home_type, by = 'type_text') %>%
+  left_join(diff_by_home_type_three, by = 'is_three') %>%
+  left_join(diff_by_home_type_three_time_distance, by = 'shot_distance') %>%
+  mutate(
+    b_time = predict(time_loess_final, newdata = end_game_seconds_remaining),
+  ) %>%
+  mutate(resid = made - mu - b_home - b_type - b_three - b_time - b_distance) %>%
+  group_by(shooter_id) %>%
+  summarise(s = sum(resid), n = n())
+
+alphas_results <- sapply(alphas, function(a) {
+  b <- shooter_residuals %>% mutate(b_shooter = s / (n + a))
+  p <- test_set %>% left_join(diff_by_home, by = 'shooter_is_home') %>%
+    left_join(diff_by_home_type, by = 'type_text') %>%
+    left_join(diff_by_home_type_three, by = 'is_three') %>%   
+    left_join(diff_by_home_type_three_time_distance, by = 'shot_distance') %>%
+    mutate(
+      b_time = predict(time_loess_final, newdata = end_game_seconds_remaining)
+    ) %>%         
+    left_join(b, by = "shooter_id") %>%
+    mutate(pred = mu + b_home + b_type + b_three + b_time + b_distance + b_shooter)
+  RMSE(p$pred, p$made)
+})
+alphas[which.min(alphas_results)]
+```
+
+Our best alpha is `r alphas[which.min(alphas_results)]`. Let's use this alpha value and regularize by shot attempts to see who stands out at the top of the "best" shooters list in NBA history. 
+
+\newpage
+
+```{r best-shooters3, fig.height = 4, cache=TRUE, cache.lazy=FALSE}
+a <- alphas[which.min(alphas_results)]
+
+shooter_rankings_final <- shooter_residuals %>%
+  mutate(b_shooter = s / (n + a))
+
+shooter_rankings_final %>%
+  inner_join(player_names, by = "shooter_id") %>%
+  arrange(desc(b_shooter)) %>%
+  head(15) %>%
+  select(shooter_name, n, b_shooter) %>%
+  knitr::kable(
+    digits      = 3,
+    col.names   = c("Player", "Shots (train)", "b_shooter"),
+    format.args = list(big.mark = ","),
+    caption     = paste0("Top 15 shooters since 2011, regularized (alpha = ", a, ")")
+  )
+```
+
+After regularization, the top of the list is made up of players with large
+numbers of shots, which is what we'd expect from a true measure of shot making.
+These are players who consistently convert their shots at a higher rate than
+the model predicts for those exact shots. The names here make sense. Steve Nash, Nikola Jokic, and Kevin Garnett are all MVPs (Most Valuable Player, the most prestigious individual award in an NBA season), known for their efficient scoring. Players like Elton Brand and David West, while not near the best scorers in NBA history, were incredibly efficient over their careers. However, names like Kurt Thomas and Craig Smith still appear here, who have less than 400 career shot attempts each, showing this regularization does not completely remove them, but pulls them down the list. 
+
+\newpage
+
+# Conclusion
+
+This project built a model of whether an NBA shot goes in, using roughly 3.5
+million field goal attempts from ESPN play-by-play data (2011–2026), and used it to estimate which players make shots most efficiently given the shots they take.
+
+Following the MovieLens approach, the model starts from the league average make rate and adds effects for home/away, shot type, 2 or 3 points, time remaining, shot distance and the shooter, with the shooter effect regularized by number of attempts.
+
+**Key findings:**
+
+- **Shot type and distance drive the predictions.** Shot type produced the largest single drop in RMSE. Distance still improved RMSE after shot type was accounted for.
+- **Home court and game time matter very little.** Both were statistically significant, but neither moved RMSE in a meaningful way.
+- **Regularization changes who looks best.** Without it, the top shooters were players with barely 100 attempts. With it, the leaders are high-volume players whose shot making holds up over thousands of shots.
+- **RMSE has a hard floor for this problem.** Every shot is a make-or-miss event, so even a perfect model has an RMSE near 0.47. The improvement from 0.498 should be read against that floor, not against zero.
+
+**Limitations:**
+
+- **No defender information.** Play-by-play data doesn't record how closely a shot was contested, which is one of the biggest factors in whether it goes in. Models built on player-tracking data can account for this; this one cannot.
+- **Data quality before 2011.** About a quarter of shot locations before 2011 were recorded at a default spot, so the analysis is limited to 2011 onward. The rankings cover players since 2011, not all of NBA history.
+- **Career-level shooter effects.** Each player gets a single effect across his career, so improvement or decline over time isn't captured.
+- **Additive model.** Effects are added independently. In reality they interact: distance affects a pull-up jumper differently than a layup.
+
+**Future work:**
+
+- Fit the effects on the logit scale, for example with logistic regression, so predictions stay between 0 and 1 and effects combine more naturally.
+- Model shot type and distance jointly, rather than as separate effects.
+- Estimate shooter effects by season to track how players develop.
+- Compare against a flexible model, such as gradient boosting, to measure how much the additive structure costs.
+
+\newpage
+
+# References
+
+**Data**
+
+- Gilani, S. (2021). *hoopR: The SportsDataverse's R Package for Men's Basketball Data* (R package version `r packageVersion("hoopR")`). https://hoopR.sportsdataverse.org. Source code: https://github.com/sportsdataverse/hoopR
+- Play-by-play data originates from ESPN (https://www.espn.com) and is distributed through the SportsDataverse data repository (https://github.com/sportsdataverse/sportsdataverse-data), accessed via `hoopR::load_nba_pbp()`.
+
+**Software**
+
+- R Core Team. *R: A Language and Environment for Statistical Computing*. R Foundation for Statistical Computing, Vienna, Austria. https://www.R-project.org
+- Wickham, H. et al. (2019). Welcome to the tidyverse. *Journal of Open Source Software*, 4(43), 1686. https://doi.org/10.21105/joss.01686
+- Kuhn, M. *caret: Classification and Regression Training*. https://CRAN.R-project.org/package=caret
+- Barrett, T. et al. *data.table: Extension of 'data.frame'*. https://CRAN.R-project.org/package=data.table
+- Irizarry, R. A. *Introduction to Data Science: Data Analysis and Prediction Algorithms with R*. https://rafalab.dfci.harvard.edu/dsbook/ (course text; source of the MovieLens modeling approach adapted here)
+
+**Use of AI tools**
+
+- Claude (Anthropic) was used throughout this project to help re-write and debug R code, validate the data cleaning and modeling steps, and draft and edit portions of the report text. All analysis choices were reviewed and the code was run and verified by the author.
